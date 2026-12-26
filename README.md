@@ -28,6 +28,7 @@ flowchart LR
 
 - **Speaking:** the original video is displayed.
 - **Not speaking:** the closed-mouth region is overlaid on the original video, with feathered edges.
+- **Transitions:** opening and closing use independently configurable, eased opacity transitions confined to the mouth patch.
 - Both videos continue to play on the same presentation-timestamp clock, including while the patch is hidden.
 - If the source stops being rendered, playback pauses to avoid unnecessary decoding.
 
@@ -81,8 +82,13 @@ Open a representative frame of the original video in an image editor. Identify t
 | Width | Patch width, in pixels |
 | Height | Patch height, in pixels |
 | Edge feather | Softness of the elliptical blending mask; increase it if a visible seam remains |
+| Opening (ms) | How long it takes to fade to the original video (default: 150 ms) |
+| Closing (ms) | How long it takes to fade in the closed-mouth patch (default: 200 ms) |
+| Hold before closing (ms) | Time to wait after speaking stops before closing the mouth (default: 100 ms) |
 
 Coordinates refer to the **original video's native resolution**, not the scaled OBS canvas. Leave a small margin around the mouth for smooth blending.
+
+Opening and closing are independent, smoothly eased opacity transitions. The hold delay helps avoid premature closure between syllables. Set all three timing controls to zero to restore immediate switching. This transition blends the patch rather than morphing the lip geometry.
 
 ### 3. Add it to OBS
 
@@ -112,6 +118,7 @@ If Discord is disconnected or no speaking event has been received, VideoTuber di
 | Videos are out of sync | Ensure their first frames represent the same instant and their duration and frame rate match. |
 | Patch appears in the wrong place | Measure X, Y, Width and Height on the original video's native resolution. |
 | Visible seam | Increase Edge feather, adjust the rectangle, or improve alignment of the two videos. |
+| Mouth switches too abruptly | Increase Opening and Closing durations. If a blend looks ghosted, shorten them. |
 | Speaking does not switch the patch | Check the Discord desktop application, active voice channel and numeric IDs. Look for `[VideoTuber] Discord IPC subscribed` in the OBS log. |
 
 ## Build from source
