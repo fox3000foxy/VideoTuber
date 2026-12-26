@@ -11,7 +11,7 @@
 
 VideoTuber is a native C++ OBS plugin for pre-recorded, reactive video avatars. Instead of switching between two static images, it continuously plays an original video and a matching closed-mouth version. Only a configurable mouth region changes when the speaker starts or stops talking.
 
-Everything runs locally inside OBS. No browser source, external web server, remote debugging, voice audio upload or separate FFmpeg installation is required.
+During streaming, playback and compositing run locally inside OBS. No browser source, external web server, remote debugging, voice audio upload or separate FFmpeg installation is required. Optional offline mouth detection runs as a standalone helper during setup.
 
 [**Download the Windows release**](https://github.com/fox3000foxy/VideoTuber/releases/latest)
 
@@ -56,7 +56,7 @@ Other operating systems and OBS major versions are not currently supported. The 
    The final binary path should be `C:\ProgramData\obs-studio\plugins\videotuber\videotuber.dll`. Administrator permissions may be required.
 4. Start OBS again.
 
-The **VideoTuber** source and **VideoTuber - Synchronized mouth** effect filter should now be available.
+The **VideoTuber** source and **VideoTuber - Synchronized mouth** effect filter should now be available. The Windows ZIP also includes the optional `videotuber-detect.exe` helper, which requires no separate Python installation.
 
 ## Create your own video avatar
 
@@ -73,7 +73,9 @@ The closed-mouth file can be a full-frame copy of the original or a pre-cropped 
 
 ### 2. Measure the mouth region
 
-Open a representative frame of the original video in an image editor. Identify the smallest rectangle that contains the mouth throughout the clip, including head movements. Check multiple frames rather than measuring just one.
+In the OBS source/filter properties, select and **Apply** the original video. Use **Detect mouth bounds (offline)** to estimate the rectangle automatically. The standalone helper reads 15 evenly spaced frames (default), estimates lip landmarks and adds 15 px of padding on every side. A completion dialog confirms the saved values; reopen the properties panel to refresh the four coordinate fields. Detection runs outside OBS and does not add AI processing during streaming.
+
+If the helper is not installed or the results are unsuitable, measure the mouth region manually from multiple representative frames. In either case, verify the rectangle visually throughout the clip, including head movement.
 
 | Setting | Meaning |
 | --- | --- |
@@ -110,23 +112,25 @@ The default application ID is the public Discord StreamKit Overlay application I
 
 If Discord is disconnected or no speaking event has been received, VideoTuber displays the closed-mouth state. It automatically reconnects to Discord. If the channel changes, update the channel ID in the plugin properties.
 
-### Optional automatic mouth bounds
+### Automatic mouth bounds and safeguards
 
-The offline helper estimates a fixed mouth rectangle from 15 evenly spaced frames, with 15 pixels of padding on each side. It does not run inside OBS.
+The optional **Detect mouth bounds (offline)** button uses a separate Windows executable bundled with the release ZIP, not the OBS process. It samples 15 points across the video and retries up to two nearby timestamps when a sampled frame has no valid face or mouth. The helper also rejects non-finite/out-of-frame landmarks and degenerate mouth geometry.
 
-Install Python 3.12 and the optional dependencies:
+**At least 60% of the samples must succeed** (9/15 by default). If detection fails, times out, or the original video changes while it runs, the plugin preserves the previous rectangle. It displays the outcome and writes a message to the OBS log. This is a fixed rectangle rather than motion tracking, so inspect it before streaming. Increase the sample count or padding if necessary; sampling cannot guarantee that extreme head positions were captured.
 
-```sh
-python -m pip install mediapipe opencv-python
+You can use the detector without OBS, too:
+
+```powershell
+videotuber-detect.exe original.mp4 --samples 15 --margin 15
 ```
 
-Download the official [Face Landmarker model](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task), then run:
+To run the unbundled source script, install MediaPipe and OpenCV in Python and supply the official [Face Landmarker model](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task) using `--model`:
 
 ```sh
-python scripts/detect-mouth.py original.mp4 --model face_landmarker.task
+python detector/detect.py original.mp4 --model face_landmarker.task
 ```
 
-Copy the JSON values for x, y, width and height into the plugin properties. Use --samples or --margin to change the defaults. Missed detections are reported; inspect the rectangle visually and increase the sample count if the mouth moves outside it. Sampling cannot guarantee coverage of every frame.
+The previous `scripts/detect-mouth.py` entrypoint forwards to the same maintained detector implementation.
 
 For a faster preparation workflow, a 30 FPS closed-mouth donor can be converted to 60 FPS using FFmpeg's fps filter (frame duplication, not motion interpolation). Match the original frame count and let VideoTuber blend the fixed region at playback. This avoids per-frame landmark detection and affine warping, at the cost of less precise alignment.
 
@@ -152,6 +156,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
 The script fetches pinned OBS 33.0.3 and FFmpeg 8.0.1 headers, generates MSVC import libraries, compiles the plugin and packages the Windows release under `dist/`. It links against the OBS installation's existing runtime libraries rather than distributing them.
+
+To also bundle the optional mouth detector, install [uv](https://docs.astral.sh/uv/) and run this **before** `scripts/build.ps1`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-detector.ps1
+```
+
+The detector build uses Python 3.12, pinned MediaPipe, OpenCV and PyInstaller dependencies, and downloads the Google Face Landmarker model with a checked SHA-256 digest. It produces `dist/videotuber-detect.exe`; the main build script includes it in the ZIP if present. The detector is substantially larger than the native DLL; you can omit it when building the plugin alone. The Windows GitHub Actions workflow packages both.
+
 
 To build with locally available matching source trees, pass `-ObsSource` and `-FFmpegSource` to the build script. The GitHub Actions workflow builds the same Windows package on each push.
 

@@ -17,6 +17,8 @@ extern "C" {
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <sstream>
+#include <cstdio>
 #include <string>
 #include <thread>
 #include <vector>
@@ -97,6 +99,7 @@ struct VT {
     std::atomic<bool> stop_video{false},stop_ipc{false},speaking{false},connected{false};
     std::atomic<int> width{0},height{0},mode{0};
     std::atomic<int64_t> last_render_ms{0};
+    std::atomic<bool> detect_busy{false};
     std::atomic<int> open_ms{150},close_ms{200},hold_ms{100};
     // These values are accessed only from the OBS rendering thread.
     double transition=0.;
@@ -271,6 +274,8 @@ static void update(void *ptr,obs_data_t *s){
     if(ipc_changed){v->stop_ipc=false;v->ipc=std::thread(ipc_thread,v,n);}
 }
 static void defaults(obs_data_t *s){
+    obs_data_set_default_int(s,"detect_samples",15);
+    obs_data_set_default_int(s,"detect_margin",15);
     obs_data_set_default_int(s,"x",0);obs_data_set_default_int(s,"y",0);
     obs_data_set_default_int(s,"width",100);obs_data_set_default_int(s,"height",100);
     obs_data_set_default_double(s,"feather",.35);
@@ -281,10 +286,153 @@ static void defaults(obs_data_t *s){
     obs_data_set_default_string(s,"channel_id","");
     obs_data_set_default_string(s,"user_id","");
 }
-static obs_properties_t *properties(void *){
+
+// Optional, independently packaged MediaPipe detector. Never loads AI into OBS.
+// The subprocess runs on a worker; only the OBS UI task changes the settings.
+static std::wstring detector_path(){
+    HMODULE module=nullptr;
+    auto address=reinterpret_cast<LPCWSTR>(&detector_path);
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,address,&module))return {};
+    wchar_t file[32768]={};
+    DWORD len=GetModuleFileNameW(module,file,32768);
+    if(!len||len>=32768)return {};
+    std::wstring path(file,len);
+    auto slash=path.find_last_of(L"\\/");
+    if(slash==std::wstring::npos)return {};
+    return path.substr(0,slash+1)+L"videotuber-detect.exe";
+}
+static std::wstring utf16(const std::string &text){
+    if(text.empty())return {};
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.c_str(),(int)text.size(),nullptr,0);
+    if(n<=0)return {};
+    std::wstring w(n,L'\0');
+    if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.c_str(),(int)text.size(),w.data(),n))return {};
+    return w;
+}
+static bool launch_detector(const std::wstring &exe,const std::wstring &video,int samples,int margin,int output[4]){
+    if(GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+    SECURITY_ATTRIBUTES security={sizeof(security),nullptr,TRUE};
+    HANDLE read=nullptr,write=nullptr;
+    if(!CreatePipe(&read,&write,&security,0))return false;
+    SetHandleInformation(read,HANDLE_FLAG_INHERIT,0);
+    STARTUPINFOW si={};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;
+    si.hStdOutput=write;si.hStdError=GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION process={};
+    std::wstring cmd=L"\""+exe+L"\" \""+video+L"\" --samples "+
+        std::to_wstring(samples)+L" --margin "+std::to_wstring(margin)+L" --plain";
+    BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,
+        CREATE_NO_WINDOW,nullptr,nullptr,&si,&process);
+    CloseHandle(write);
+    if(!ok){CloseHandle(read);return false;}
+    // Do not wait indefinitely on a broken media decoder or detector.
+    DWORD wait=WaitForSingleObject(process.hProcess,120000);
+    if(wait==WAIT_TIMEOUT){
+        TerminateProcess(process.hProcess,1);
+        WaitForSingleObject(process.hProcess,5000);
+    }
+    DWORD code=1;GetExitCodeProcess(process.hProcess,&code);
+    CloseHandle(process.hThread);CloseHandle(process.hProcess);
+    char buffer[256]={};DWORD received=0;
+    BOOL got=ReadFile(read,buffer,sizeof(buffer)-1,&received,nullptr);
+    CloseHandle(read);
+    if(wait!=WAIT_OBJECT_0||code!=0||!got||received==0)return false;
+    int x,y,w,h;std::string extra;
+    std::istringstream stream(std::string(buffer,received));
+    if(!(stream>>x>>y>>w>>h)||(stream>>extra))return false;
+    if(x<0||y<0||w<1||h<1||x>8192||y>8192||w>8192||h>8192)return false;
+    output[0]=x;output[1]=y;output[2]=w;output[3]=h;
+    return true;
+}
+struct DetectionResult {
+    VT *instance;
+    obs_source_t *source;
+    std::string original;
+    int bounds[4]={};
+    int previous[4]={};
+    bool success=false;
+};
+static void detection_ui(void *param){
+    std::unique_ptr<DetectionResult> r(static_cast<DetectionResult*>(param));
+    obs_data_t *settings=obs_source_get_settings(r->source);
+    bool same=settings&&r->original==obs_data_get_string(settings,"original");
+    if(same){
+        const char *names[]={"x","y","width","height"};
+        for(int i=0;i<4;++i)
+            if((int)obs_data_get_int(settings,names[i])!=r->previous[i])same=false;
+    }
+    if(r->success&&same){
+        obs_data_set_int(settings,"x",r->bounds[0]);obs_data_set_int(settings,"y",r->bounds[1]);
+        obs_data_set_int(settings,"width",r->bounds[2]);obs_data_set_int(settings,"height",r->bounds[3]);
+        obs_source_update(r->source,settings);
+        blog(LOG_INFO,"[VideoTuber] Detected bounds x=%d y=%d width=%d height=%d",
+            r->bounds[0],r->bounds[1],r->bounds[2],r->bounds[3]);
+        std::wstring msg=L"Detected: X="+std::to_wstring(r->bounds[0])+
+            L", Y="+std::to_wstring(r->bounds[1])+
+            L", Width="+std::to_wstring(r->bounds[2])+
+            L", Height="+std::to_wstring(r->bounds[3])+
+            L".\n\nSettings saved. Reopen this properties panel to see the new numbers.";
+        MessageBoxW(nullptr,msg.c_str(),L"VideoTuber - Mouth detected",MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND);
+    }else{
+        blog(LOG_WARNING,"[VideoTuber] Detection unsuccessful or original video changed");
+        MessageBoxW(nullptr,
+            same?L"Face detection failed. The previous bounds were preserved.\nCheck the OBS log, input video, and optional detector installation.":
+                 L"The video or rectangle changed during detection. The result was discarded.",
+            L"VideoTuber - Detection",MB_OK|MB_ICONWARNING|MB_SETFOREGROUND);
+    }
+    if(settings)obs_data_release(settings);
+    r->instance->detect_busy=false;
+    obs_source_release(r->source);
+}
+static bool detect_clicked(obs_properties_t *,obs_property_t *,void *data){
+    VT *v=static_cast<VT*>(data);
+    if(!v||v->detect_busy.exchange(true))return false;
+    obs_data_t *settings=obs_source_get_settings(v->context);
+    if(!settings){v->detect_busy=false;return false;}
+    std::string original=obs_data_get_string(settings,"original");
+    int samples=(int)obs_data_get_int(settings,"detect_samples");
+    int margin=(int)obs_data_get_int(settings,"detect_margin");
+    int previous[4]={(int)obs_data_get_int(settings,"x"),(int)obs_data_get_int(settings,"y"),
+        (int)obs_data_get_int(settings,"width"),(int)obs_data_get_int(settings,"height")};
+    obs_data_release(settings);
+    if(samples<1||samples>120)samples=15;
+    if(margin<0||margin>300)margin=15;
+    auto exe=detector_path();
+    if(original.empty()||exe.empty()||GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES){
+        v->detect_busy=false;
+        MessageBoxW(nullptr,
+            L"Choose and apply an original video first, and install videotuber-detect.exe next to videotuber.dll.",
+            L"VideoTuber - Detector missing",MB_OK|MB_ICONWARNING|MB_SETFOREGROUND);
+        return false;
+    }
+    auto ref=obs_source_get_ref(v->context);
+    if(!ref){v->detect_busy=false;return false;}
+    auto input=utf16(original);
+    if(input.empty()){obs_source_release(ref);v->detect_busy=false;return false;}
+    try{
+        std::thread([v,ref,original,exe,input,samples,margin,previous]{
+            auto *result=new DetectionResult{};
+            result->instance=v;result->source=ref;result->original=original;
+            std::copy(previous,previous+4,result->previous);
+            result->success=launch_detector(exe,input,samples,margin,result->bounds);
+            obs_queue_task(OBS_TASK_UI,detection_ui,result,false);
+        }).detach();
+    }catch(...){
+        obs_source_release(ref);v->detect_busy=false;
+        blog(LOG_ERROR,"[VideoTuber] Could not start detector worker");
+        return false;
+    }
+    blog(LOG_INFO,"[VideoTuber] Mouth detection started (%d samples, %dpx margin)",samples,margin);
+    return false;
+}
+static obs_properties_t *properties(void *data){
     auto *p=obs_properties_create();
     obs_properties_add_path(p,"original","Original video",OBS_PATH_FILE,"Videos (*.mp4 *.mkv *.mov *.webm);;All files (*.*)",nullptr);
     obs_properties_add_path(p,"patched","Patched video",OBS_PATH_FILE,"Videos (*.mp4 *.mkv *.mov *.webm);;All files (*.*)",nullptr);
+    obs_properties_add_int(p,"detect_samples","Detection samples",1,120,1);
+    obs_properties_add_int(p,"detect_margin","Detection padding (px)",0,300,1);
+    obs_properties_add_button2(p,"detect_button","Detect mouth bounds (offline)",detect_clicked,data);
     obs_properties_add_int(p,"x","X (px)",0,8192,1);obs_properties_add_int(p,"y","Y (px)",0,8192,1);
     obs_properties_add_int(p,"width","Width (px)",1,8192,1);obs_properties_add_int(p,"height","Height (px)",1,8192,1);
     obs_properties_add_float_slider(p,"feather","Edge feather",.01,1,.01);

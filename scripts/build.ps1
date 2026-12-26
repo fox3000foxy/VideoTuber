@@ -60,17 +60,24 @@ Push-Location $BuildDirectory
 try {
     $args = @('/nologo','/std:c++17','/EHsc','/O2','/MT','/LD','/utf-8',
         "/I$generated","/I$obsHeaders","/I$FFmpegSource",
-        (Join-Path $root 'src\videotuber.cpp')) + $libs + @('/link',"/OUT:$dll","/IMPLIB:$(Join-Path $BuildDirectory 'videotuber.lib')")
+        (Join-Path $root 'src\videotuber.cpp')) + $libs + @('user32.lib') + @('/link',"/OUT:$dll","/IMPLIB:$(Join-Path $BuildDirectory 'videotuber.lib')")
     Run-Checked 'cl.exe' $args
 } finally {
     Pop-Location
 }
 
 $package = Join-Path $BuildDirectory 'package'
+if (Test-Path $package) { Remove-Item $package -Recurse -Force }
 $plugin = Join-Path $package 'videotuber'
 New-Item -ItemType Directory -Force $plugin,(Join-Path $plugin 'data') | Out-Null
 Copy-Item $dll (Join-Path $plugin 'videotuber.dll') -Force
+$detectorExe = Join-Path $DistDirectory 'videotuber-detect.exe'
+if (Test-Path $detectorExe) {
+    Copy-Item $detectorExe (Join-Path $plugin 'videotuber-detect.exe') -Force
+    Write-Host 'Including optional standalone mouth detector'
+}
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $plugin 'LICENSE.txt') -Force
+Copy-Item (Join-Path $root 'THIRD_PARTY_NOTICES.md') (Join-Path $plugin 'data\THIRD_PARTY_NOTICES.txt') -Force
 'VideoTuber uses the OBS and FFmpeg libraries provided by the installed OBS Studio.' | Set-Content -Encoding Ascii (Join-Path $plugin 'data\README.txt')
 $zip = Join-Path $DistDirectory 'VideoTuber-windows-x64.zip'
 Compress-Archive -Path $plugin -DestinationPath $zip -Force

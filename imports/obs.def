@@ -35,3 +35,10 @@ gs_effect_get_param_by_name
 gs_effect_set_texture
 gs_effect_loop
 gs_draw_sprite
+obs_data_set_int
+obs_source_get_settings
+obs_source_get_ref
+obs_source_release
+obs_source_update
+obs_queue_task
+obs_properties_add_button2

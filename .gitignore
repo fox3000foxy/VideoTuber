@@ -13,3 +13,10 @@
 *.webm
 *.mov
 *.wav
+/detector/models/
+/detector/.venv/
+/detector/build/
+/detector/dist/
+/detector/*.spec
+__pycache__/
+*.pyc
