@@ -1,0 +1,4 @@
+LIBRARY avutil-60.dll
+EXPORTS
+av_frame_alloc
+av_frame_free

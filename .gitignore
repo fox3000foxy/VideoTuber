@@ -1,0 +1,15 @@
+/build/
+/dist/
+/.deps/
+*.dll
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+*.zip
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.wav

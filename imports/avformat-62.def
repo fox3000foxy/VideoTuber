@@ -1,0 +1,9 @@
+LIBRARY avformat-62.dll
+EXPORTS
+avformat_open_input
+avformat_find_stream_info
+av_find_best_stream
+av_guess_frame_rate
+av_read_frame
+av_seek_frame
+avformat_close_input

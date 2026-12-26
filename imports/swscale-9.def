@@ -1,0 +1,5 @@
+LIBRARY swscale-9.dll
+EXPORTS
+sws_getCachedContext
+sws_scale
+sws_freeContext
