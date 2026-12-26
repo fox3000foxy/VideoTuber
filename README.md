@@ -110,6 +110,26 @@ The default application ID is the public Discord StreamKit Overlay application I
 
 If Discord is disconnected or no speaking event has been received, VideoTuber displays the closed-mouth state. It automatically reconnects to Discord. If the channel changes, update the channel ID in the plugin properties.
 
+### Optional automatic mouth bounds
+
+The offline helper estimates a fixed mouth rectangle from 15 evenly spaced frames, with 15 pixels of padding on each side. It does not run inside OBS.
+
+Install Python 3.12 and the optional dependencies:
+
+```sh
+python -m pip install mediapipe opencv-python
+```
+
+Download the official [Face Landmarker model](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task), then run:
+
+```sh
+python scripts/detect-mouth.py original.mp4 --model face_landmarker.task
+```
+
+Copy the JSON values for x, y, width and height into the plugin properties. Use --samples or --margin to change the defaults. Missed detections are reported; inspect the rectangle visually and increase the sample count if the mouth moves outside it. Sampling cannot guarantee coverage of every frame.
+
+For a faster preparation workflow, a 30 FPS closed-mouth donor can be converted to 60 FPS using FFmpeg's fps filter (frame duplication, not motion interpolation). Match the original frame count and let VideoTuber blend the fixed region at playback. This avoids per-frame landmark detection and affine warping, at the cost of less precise alignment.
+
 ## Troubleshooting
 
 | Issue | What to check |
