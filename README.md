@@ -84,11 +84,14 @@ If the helper is not installed or the results are unsuitable, measure the mouth 
 | Width | Patch width, in pixels |
 | Height | Patch height, in pixels |
 | Edge feather | Softness of the elliptical blending mask; increase it if a visible seam remains |
+| Show mouth region (debug) | Draws a red rectangle and the ellipse boundary over the video to inspect the patch, including when speaking. Disabled by default; disable it before streaming. |
 | Opening (ms) | How long it takes to fade to the original video (default: 150 ms) |
 | Closing (ms) | How long it takes to fade in the closed-mouth patch (default: 200 ms) |
 | Hold before closing (ms) | Time to wait after speaking stops before closing the mouth (default: 100 ms) |
 
 Coordinates refer to the **original video's native resolution**, not the scaled OBS canvas. Leave a small margin around the mouth for smooth blending.
+
+Enable **Show mouth region (debug)** to inspect the rectangle and the elliptical mask on the preview. The red overlay is rendered into the OBS source output and will also appear in recordings or streams while enabled. Turn the option off after checking the alignment.
 
 Opening and closing are independent, smoothly eased opacity transitions. The hold delay helps avoid premature closure between syllables. Set all three timing controls to zero to restore immediate switching. This transition blends the patch rather than morphing the lip geometry.
 

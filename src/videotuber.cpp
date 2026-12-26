@@ -36,6 +36,7 @@ struct Pair {
 struct Config {
     std::string original, patch, client, channel, user;
     int x=0,y=0,w=100,h=100, mode=0;
+    bool debug_region=false;
     double feather=.35;
     int open_ms=150,close_ms=200,hold_ms=100;
 };
@@ -106,6 +107,9 @@ struct VT {
     bool transition_initialized=false;
     int64_t last_transition_ms=0,last_spoke_ms=-1000000;
     int last_alpha=-1;
+    bool last_debug=false;
+    int last_debug_bounds[4]={};
+    std::vector<uint8_t> debug_pixels;
     std::vector<uint8_t> transition_pixels;
     std::thread video,ipc;
     gs_texture_t *texture=nullptr;
@@ -255,6 +259,7 @@ static void update(void *ptr,obs_data_t *s){
     n.original=obs_data_get_string(s,"original");n.patch=obs_data_get_string(s,"patched");
     n.client=obs_data_get_string(s,"client_id");n.channel=obs_data_get_string(s,"channel_id");n.user=obs_data_get_string(s,"user_id");
     n.x=(int)obs_data_get_int(s,"x");n.y=(int)obs_data_get_int(s,"y");n.w=(int)obs_data_get_int(s,"width");n.h=(int)obs_data_get_int(s,"height");
+    n.debug_region=obs_data_get_bool(s,"debug_region");
     n.feather=obs_data_get_double(s,"feather");n.mode=(int)obs_data_get_int(s,"mode");
     n.open_ms=std::clamp((int)obs_data_get_int(s,"open_ms"),0,500);
     n.close_ms=std::clamp((int)obs_data_get_int(s,"close_ms"),0,500);
@@ -274,6 +279,7 @@ static void update(void *ptr,obs_data_t *s){
     if(ipc_changed){v->stop_ipc=false;v->ipc=std::thread(ipc_thread,v,n);}
 }
 static void defaults(obs_data_t *s){
+    obs_data_set_default_bool(s,"debug_region",false);
     obs_data_set_default_int(s,"detect_samples",15);
     obs_data_set_default_int(s,"detect_margin",15);
     obs_data_set_default_int(s,"x",0);obs_data_set_default_int(s,"y",0);
@@ -435,6 +441,7 @@ static obs_properties_t *properties(void *data){
     obs_properties_add_button2(p,"detect_button","Detect mouth bounds (offline)",detect_clicked,data);
     obs_properties_add_int(p,"x","X (px)",0,8192,1);obs_properties_add_int(p,"y","Y (px)",0,8192,1);
     obs_properties_add_int(p,"width","Width (px)",1,8192,1);obs_properties_add_int(p,"height","Height (px)",1,8192,1);
+    obs_properties_add_bool(p,"debug_region","Show mouth region (debug)");
     obs_properties_add_float_slider(p,"feather","Edge feather",.01,1,.01);
     obs_properties_add_int_slider(p,"open_ms","Opening (ms)",0,500,1);
     obs_properties_add_int_slider(p,"close_ms","Closing (ms)",0,500,1);
@@ -497,6 +504,22 @@ static const uint8_t *transition_image(VT *v,const Pair &f,int a){
     }
     return v->transition_pixels.data();
 }
+// Draw the actual elliptical mask boundary and its bounding rectangle.
+static const uint8_t *debug_image(VT *v,const uint8_t *pixels,int w,int h,const Config &c){
+    v->debug_pixels.assign(pixels,pixels+size_t(w)*h*4);
+    if(c.w<=0||c.h<=0)return v->debug_pixels.data();
+    int x0=std::clamp(c.x,0,w),y0=std::clamp(c.y,0,h);
+    int x1=std::clamp(c.x+c.w,0,w),y1=std::clamp(c.y+c.h,0,h);
+    double rx=c.w*.5,ry=c.h*.5;
+    for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x){
+        double r=std::hypot((x+.5-c.x-rx)/rx,(y+.5-c.y-ry)/ry);
+        bool edge=x-c.x<2||c.x+c.w-1-x<2||y-c.y<2||c.y+c.h-1-y<2;
+        if(!edge&&std::abs(r-1.)>2./std::min(rx,ry))continue;
+        auto *p=&v->debug_pixels[(size_t(y)*w+x)*4];
+        p[0]=0;p[1]=0;p[2]=255;p[3]=255;
+    }
+    return v->debug_pixels.data();
+}
 static void render(void *ptr,gs_effect_t *){
     auto *v=static_cast<VT*>(ptr);const auto now=clock_ms();v->last_render_ms=now;std::shared_ptr<Pair> f;
     {std::lock_guard<std::mutex> l(v->frame_lock);f=v->latest;}
@@ -510,8 +533,16 @@ static void render(void *ptr,gs_effect_t *){
         v->texw=w;v->texh=h;
     }
     if(!v->texture)return;
-    if(new_tex||v->displayed!=f||v->last_alpha!=alpha){
-        gs_texture_set_image(v->texture,transition_image(v,*f,alpha),w*4,false);
+    auto c=v->config();
+    int bounds[]={c.x,c.y,c.w,c.h};
+    bool debug_changed=c.debug_region!=v->last_debug||
+        (c.debug_region&&!std::equal(bounds,bounds+4,v->last_debug_bounds));
+    if(new_tex||v->displayed!=f||v->last_alpha!=alpha||debug_changed){
+        auto pixels=transition_image(v,*f,alpha);
+        if(c.debug_region)pixels=debug_image(v,pixels,w,h,c);
+        gs_texture_set_image(v->texture,pixels,w*4,false);
+        v->last_debug=c.debug_region;
+        std::copy(bounds,bounds+4,v->last_debug_bounds);
         v->displayed=f;v->last_alpha=alpha;
     }
     gs_effect_t *effect=obs_get_base_effect(OBS_EFFECT_DEFAULT);

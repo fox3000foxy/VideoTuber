@@ -42,3 +42,6 @@ obs_source_release
 obs_source_update
 obs_queue_task
 obs_properties_add_button2
+obs_data_get_bool
+obs_data_set_default_bool
+obs_properties_add_bool
