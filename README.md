@@ -65,7 +65,7 @@ The **VideoTuber** source and **VideoTuber - Synchronized mouth** effect filter 
 Use footage of yourself, your own character, or a person who has given you permission to create this avatar.
 
 - Record or export the **original video** with the natural movements you want to loop.
-- Create a **closed-mouth video** with the same motion and framing. For example, use a video editor or a lip-sync tool driven by silent audio to neutralize the mouth.
+- Create a **closed-mouth video** with the same motion and framing. For example, use a video editor or FaceFusion’s face editor with the lip-open ratio set to -1.0. Audio-driven lip-sync tools can also be tested, but silent audio does not guarantee closed lips.
 - Keep the beginning, duration, frame rate, resolution and frame sequence aligned. Do not remove individual frames from only one file.
 - Choose a continuous segment whose framing stays consistent, and check that both videos loop acceptably.
 
@@ -134,6 +134,51 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 The script fetches pinned OBS 33.0.3 and FFmpeg 8.0.1 headers, generates MSVC import libraries, compiles the plugin and packages the Windows release under `dist/`. It links against the OBS installation's existing runtime libraries rather than distributing them.
 
 To build with locally available matching source trees, pass `-ObsSource` and `-FFmpegSource` to the build script. The GitHub Actions workflow builds the same Windows package on each push.
+
+## Why VideoTuber exists
+
+The original goal was to turn existing footage into a reactive avatar without running a full facial animation or lip-sync model during a stream. The avatar should retain its natural head movements, expressions and image quality, while leaving CPU and GPU resources available for OBS, games and other applications.
+
+Rather than reconstructing an entire face or generating speech-dependent mouth movements in real time, we chose to move the expensive work offline. The runtime only needs to know whether the speaker is talking.
+
+### From experiments to a native plugin
+
+1. **Prepare the footage.** Crop the camera region, remove irrelevant sections and preserve the original frame rate. Avoid unnecessary restoration or upscaling.
+2. **Try audio-driven lip synchronization.** [Wav2Lip](https://github.com/Rudrabha/Wav2Lip) was tested with silent audio. Silence did not consistently produce closed lips, and the generated lower face sometimes looked overly smooth.
+3. **Control the mouth directly.** [FaceFusion](https://github.com/facefusion/facefusion), using its LivePortrait-based face editor, produced more convincing results with the lip-open ratio set to -1.0. This was selected for offline preparation, not as a runtime dependency.
+4. **Reduce preprocessing cost.** Local CPU and GPU experiments showed that processing every frame of long recordings would be expensive. We tested cloud CUDA inference, reduced the inference rate from 60 to 30 FPS, and used [MediaPipe](https://github.com/google-ai-edge/mediapipe) facial landmarks and affine alignment to transfer the corrected mouth onto intermediate original frames. This preserved the 60 FPS output without synthesizing every frame.
+5. **Prototype the overlay.** Two synchronized HTML video elements and a clipped mouth layer demonstrated the basic idea. A fixed rectangle covering the mouth across sampled frames was sufficient for the runtime overlay. Browser synchronization, visible patch edges and communicating Discord speaking state across origins complicated this approach.
+6. **Remove the browser entirely.** After experimenting with Discord StreamKit speaking events and browser debugging, we moved playback and compositing into a native OBS plugin. Local Discord IPC provides speaking events, FFmpeg handles decoding, and OBS handles texture rendering. No separate browser, HTTP server, debugging connection or microphone analysis is needed.
+7. **Smooth the state changes.** The first version switched the patch instantly. Version 0.2.0 introduced independently configurable opening and closing fades, plus a short hold before closing. These are inexpensive opacity transitions, not neural interpolation or geometric lip morphing.
+
+### Offline preprocessing benchmarks
+
+The following are observations from a 20-second development clip, not standardized hardware benchmarks. The original clip ran at 60 FPS; the cloud thread-count comparison used a 30 FPS input.
+
+| Backend | Configuration | Observed throughput |
+| --- | --- | ---: |
+| FaceFusion / DirectML | Intel Iris Xe, 2 threads, 60 FPS input | ~0.27 frames/s |
+| FaceFusion / CUDA | GTX 970, 1 thread, 60 FPS input | ~0.16 frames/s (early run) |
+| FaceFusion / CUDA | NVIDIA L4, 1 thread, 60 FPS input | 6.18 frames/s |
+| FaceFusion / CUDA | NVIDIA L4, 2 threads, 30 FPS input | 6.39 frames/s |
+| FaceFusion / CUDA | NVIDIA L4, 4 threads, 30 FPS input | 9.33 frames/s |
+| FaceFusion / CUDA | NVIDIA L4, 6 threads, 30 FPS input | 4.62 frames/s |
+| FaceFusion / CUDA | NVIDIA L4, 8 threads, 30 FPS input | 8.97 frames/s |
+
+The cloud measurements include startup and processing overhead; the six-thread run also included cold model downloads. They should not be interpreted as a controlled comparison of thread counts. Four threads were selected for the longer preprocessing run, which saves independently validated five-minute segments to allow resuming after interruptions.
+
+OpenVINO was also investigated locally: the GPU provider initialized, but the tested face-editor generator failed on an unsupported operation. CUDA on the older GTX 970 required compatible ONNX Runtime and cuDNN versions. These experiments reinforced the decision to keep inference out of the OBS plugin.
+
+### What we deliberately avoided
+
+- Training or distributing a custom face model for each avatar.
+- Real-time neural lip synchronization, face reconstruction or full-frame generation.
+- Replacing the whole face when only the mouth needs to change.
+- Requiring a dedicated GPU, Python environment or model downloads at streaming time.
+- Depending on browser overlays, injected scripts, remote debugging or an external server.
+- Building a separate GUI or bundling another copy of FFmpeg when OBS already provides the necessary infrastructure.
+
+The trade-off is that each avatar requires two aligned videos prepared in advance. The mouth does not follow individual phonemes or the actual words being spoken. This is a deliberately simpler approach for reactive prerecorded avatars, rather than a general-purpose facial animation system.
 
 ## Project scope
 
