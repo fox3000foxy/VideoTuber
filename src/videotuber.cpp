@@ -43,6 +43,7 @@ struct Config {
 struct Reader {
     AVFormatContext *fmt=nullptr; AVCodecContext *codec=nullptr;
     AVPacket *pkt=nullptr; AVFrame *frame=nullptr; SwsContext *sws=nullptr;
+    std::vector<uint8_t> conversion_buffer;
     int stream=-1; bool drained=false; double step=1./60., origin=0, last=-1; bool first=true;
     ~Reader(){if(sws)sws_freeContext(sws); av_frame_free(&frame);av_packet_free(&pkt);avcodec_free_context(&codec);avformat_close_input(&fmt);}
     bool open(const std::string &path){
@@ -77,8 +78,18 @@ struct Reader {
         sws=sws_getCachedContext(sws,w,h,(AVPixelFormat)frame->format,w,h,AV_PIX_FMT_BGRA,SWS_BILINEAR,nullptr,nullptr,nullptr);
         if(!sws)return false;
         out.w=w;out.h=h;out.pixels.resize(size_t(w)*h*4);
-        uint8_t *dst[]={out.pixels.data()};int stride[]={w*4};
+        // libswscale SIMD paths may access padding beyond the visible row.
+        // Decode into an aligned, padded buffer, then pack the visible pixels.
+        constexpr size_t alignment=64;
+        const size_t row_bytes=size_t(w)*4;
+        const size_t pitch=(row_bytes+alignment-1)&~(alignment-1);
+        conversion_buffer.resize(pitch*h+alignment+AV_INPUT_BUFFER_PADDING_SIZE);
+        auto address=reinterpret_cast<uintptr_t>(conversion_buffer.data());
+        auto *aligned=reinterpret_cast<uint8_t*>((address+alignment-1)&~(uintptr_t(alignment)-1));
+        uint8_t *dst[]={aligned};int stride[]={static_cast<int>(pitch)};
         if(sws_scale(sws,frame->data,frame->linesize,0,h,dst,stride)!=h)return false;
+        for(int y=0;y<h;++y)
+            std::memcpy(out.pixels.data()+size_t(y)*row_bytes,aligned+size_t(y)*pitch,row_bytes);
         double pts=frame->best_effort_timestamp==AV_NOPTS_VALUE ? (first?0:origin+last+step) :
             frame->best_effort_timestamp*av_q2d(fmt->streams[stream]->time_base);
         if(first){origin=pts;first=false;}
@@ -98,7 +109,9 @@ struct VT {
     Config cfg;
     std::shared_ptr<Pair> latest,displayed;
     std::atomic<bool> stop_video{false},stop_ipc{false},speaking{false},connected{false};
-    std::atomic<int> width{0},height{0},mode{0};
+    // Even before the first decoded frame, OBS filters need nonzero dimensions.
+    std::atomic<int> width{640},height{360},mode{0};
+    std::atomic<bool> frame_ready{false};
     std::atomic<int64_t> last_render_ms{0};
     std::atomic<bool> detect_busy{false};
     std::atomic<int> open_ms{150},close_ms{200},hold_ms{100};
@@ -112,7 +125,7 @@ struct VT {
     std::vector<uint8_t> debug_pixels;
     std::vector<uint8_t> transition_pixels;
     std::thread video,ipc;
-    gs_texture_t *texture=nullptr;
+    gs_texture_t *texture=nullptr,*placeholder=nullptr;
     int texw=0,texh=0;
     VT(obs_source_t *s,bool f):context(s),filter(f){}
     Config config(){std::lock_guard<std::mutex> l(config_lock);return cfg;}
@@ -172,7 +185,7 @@ static void video_thread(VT *v,Config c){
             // Keep the original media clock even if decoding is briefly late.
             if(Clock::now()-deadline>250ms)continue;
             v->width=pair->original.w;v->height=pair->original.h;
-            {std::lock_guard<std::mutex> l(v->frame_lock);v->latest=std::move(pair);}
+            {std::lock_guard<std::mutex> l(v->frame_lock);v->latest=std::move(pair);v->frame_ready=true;}
             // Pause both decoders on the same clock when no OBS render consumes frames.
             if(clock_ms()-v->last_render_ms.load()>2000){
                 auto paused=Clock::now();
@@ -272,9 +285,17 @@ static void update(void *ptr,obs_data_t *s){
     if(ipc_changed)stop_ipc(v);
     {std::lock_guard<std::mutex> l(v->config_lock);v->cfg=n;}
     if(video_changed){
-        {std::lock_guard<std::mutex> l(v->frame_lock);v->latest.reset();}
-        v->width=0;v->height=0;v->stop_video=false;
-        if(!n.original.empty())v->video=std::thread(video_thread,v,n);
+        {std::lock_guard<std::mutex> l(v->frame_lock);v->latest.reset();v->frame_ready=false;}
+        // Preserve the last known dimensions while opening a new file.
+        v->stop_video=false;
+        if(!n.original.empty()){
+            try{
+                v->video=std::thread([v,n]{
+                    try{video_thread(v,n);}
+                    catch(...){blog(LOG_ERROR,"[VideoTuber] Video worker failed; keeping a safe output");}
+                });
+            }catch(...){blog(LOG_ERROR,"[VideoTuber] Could not start video worker");}
+        }
     }
     if(ipc_changed){v->stop_ipc=false;v->ipc=std::thread(ipc_thread,v,n);}
 }
@@ -458,17 +479,24 @@ static void *create_filter(obs_data_t *s,obs_source_t *src){return create_common
 static void *create_source(obs_data_t *s,obs_source_t *src){return create_common(s,src,false);}
 static void destroy(void *ptr){
     auto *v=static_cast<VT*>(ptr);stop_video(v);stop_ipc(v);
-    if(v->texture){obs_enter_graphics();gs_texture_destroy(v->texture);obs_leave_graphics();}delete v;
+    if(v->texture||v->placeholder){
+        obs_enter_graphics();
+        if(v->texture)gs_texture_destroy(v->texture);
+        if(v->placeholder)gs_texture_destroy(v->placeholder);
+        obs_leave_graphics();
+    }delete v;
 }
 static uint32_t get_width(void *ptr){
-    auto *v=static_cast<VT*>(ptr);int w=v->width;
-    auto *t=v->filter?obs_filter_get_target(v->context):nullptr;
-    return w>0?w:(t?obs_source_get_base_width(t):0);
+    auto *v=static_cast<VT*>(ptr);
+    auto *t=v->filter&&!v->frame_ready?obs_filter_get_target(v->context):nullptr;
+    uint32_t w=t?obs_source_get_base_width(t):0;
+    return w?w:static_cast<uint32_t>(v->width.load());
 }
 static uint32_t get_height(void *ptr){
-    auto *v=static_cast<VT*>(ptr);int h=v->height;
-    auto *t=v->filter?obs_filter_get_target(v->context):nullptr;
-    return h>0?h:(t?obs_source_get_base_height(t):0);
+    auto *v=static_cast<VT*>(ptr);
+    auto *t=v->filter&&!v->frame_ready?obs_filter_get_target(v->context):nullptr;
+    uint32_t h=t?obs_source_get_base_height(t):0;
+    return h?h:static_cast<uint32_t>(v->height.load());
 }
 // Move toward the target using one shared visual clock, then smooth the
 // opacity curve. Reversals continue from the current opacity.
@@ -520,10 +548,30 @@ static const uint8_t *debug_image(VT *v,const uint8_t *pixels,int w,int h,const 
     }
     return v->debug_pixels.data();
 }
+static void render_placeholder(VT *v){
+    if(v->filter){
+        auto *target=obs_filter_get_target(v->context);
+        if(target&&obs_source_get_base_width(target)&&obs_source_get_base_height(target)){
+            obs_source_skip_video_filter(v->context);
+            return;
+        }
+    }
+    // Draw a transparent pixel, scaled to the reported source size. This also
+    // gives chained shader/scale filters a valid render target during reloads.
+    if(!v->placeholder){
+        const uint8_t transparent[4]={0,0,0,0};
+        const uint8_t *data[]={transparent};
+        v->placeholder=gs_texture_create(1,1,GS_BGRA,1,data,0);
+    }
+    auto *effect=obs_get_base_effect(OBS_EFFECT_DEFAULT);
+    if(!v->placeholder||!effect)return;
+    gs_effect_set_texture(gs_effect_get_param_by_name(effect,"image"),v->placeholder);
+    while(gs_effect_loop(effect,"Draw"))gs_draw_sprite(v->placeholder,0,get_width(v),get_height(v));
+}
 static void render(void *ptr,gs_effect_t *){
     auto *v=static_cast<VT*>(ptr);const auto now=clock_ms();v->last_render_ms=now;std::shared_ptr<Pair> f;
     {std::lock_guard<std::mutex> l(v->frame_lock);f=v->latest;}
-    if(!f){if(v->filter)obs_source_skip_video_filter(v->context);return;}
+    if(!f){render_placeholder(v);return;}
     int w=f->original.w,h=f->original.h;
     int alpha=transition_alpha(v,now);if(f->closed.empty())alpha=0;
     bool new_tex=!v->texture||w!=v->texw||h!=v->texh;
@@ -532,7 +580,7 @@ static void render(void *ptr,gs_effect_t *){
         v->texture=gs_texture_create(w,h,GS_BGRA,1,nullptr,GS_DYNAMIC);
         v->texw=w;v->texh=h;
     }
-    if(!v->texture)return;
+    if(!v->texture){render_placeholder(v);return;}
     auto c=v->config();
     int bounds[]={c.x,c.y,c.w,c.h};
     bool debug_changed=c.debug_region!=v->last_debug||
@@ -546,6 +594,7 @@ static void render(void *ptr,gs_effect_t *){
         v->displayed=f;v->last_alpha=alpha;
     }
     gs_effect_t *effect=obs_get_base_effect(OBS_EFFECT_DEFAULT);
+    if(!effect)return;
     gs_effect_set_texture(gs_effect_get_param_by_name(effect,"image"),v->texture);
     while(gs_effect_loop(effect,"Draw"))gs_draw_sprite(v->texture,0,w,h);
 }
