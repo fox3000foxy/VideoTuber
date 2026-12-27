@@ -220,4 +220,10 @@ The trade-off is that each avatar requires two aligned videos prepared in advanc
 
 VideoTuber is an early release. It currently uses CPU video decoding and GPU texture rendering through OBS, and assumes the videos are already prepared. It is not a live face-tracking engine, a voice converter, or a tool for generating a closed-mouth video.
 
-VideoTuber is distributed under [GPL-2.0-or-later](LICENSE), in line with its use of libobs. OBS Studio and FFmpeg are separate projects; VideoTuber is not affiliated with OBS Project or Discord.
+## License
+
+VideoTuber is distributed under [GPL-2.0-or-later](LICENSE), in line with its use of libobs.
+
+Most of my open-source projects are MIT-licensed, so VideoTuber is a bit of an exception. I generally prefer permissive licenses, but since this is a native OBS plugin, keeping it compatible with the GPL makes sense. I built this project for the fun of open source and to give something back to the community. Having one GPL repository in a sea of MIT repositories is not a problem.
+
+OBS Studio and FFmpeg are separate projects; VideoTuber is not affiliated with OBS Project or Discord.
